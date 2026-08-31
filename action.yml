@@ -67,23 +67,67 @@ inputs:
     required: false
     default: '.'
   language:
-    description: "[source] Runtime to install: java | python | node | dotnet"
+    description: "[source] Runtime to install: java | python | node | dotnet | golang | rust"
     required: false
     default: ''
   language_version:
-    description: "[source] Version to install (required if language set). java: '17', python: '3.10', node: '18', dotnet: '8.0'"
+    description: "[source] Version to install (required if language set). java: '17', python: '3.10', node: '18' | '20' | '22' | '24' | '26', dotnet: '8.0', golang: '1.18' | '1.19' | '1.20' | '1.21' | '1.22' | '1.23' | '1.24' | '1.25' | '1.26', rust: e.g. '1.75.0' (a real rustup toolchain version)"
     required: false
     default: ''
   matching_ref:
     description: "[source] Branch/tag/commit being scanned (defaults to current branch)"
     required: false
     default: ''
+  pip_extra_index_url:
+    description: "[source/python] Space-separated list of extra pip index URLs for resolving private packages (sets PIP_EXTRA_INDEX_URL). Include credentials in the URL, e.g. https://user:token@registry.example.com/simple/"
+    required: false
+    default: ''
 
   # ── Post-scan ────────────────────────────────────────────────────────────────
   post_scan:
-    description: "scan_only | fix_plan"
+    description: "scan_only | fix_plan | fix_plan_gos_compat (Python and Node.js source scans only; checks Fortknox package availability and installation compatibility, then retrieves verified candidate manifests)"
     required: false
     default: "scan_only"
+  connect_to_fortknox:
+    description: "[fix_plan_gos_compat only] When false, the compat check only ever suggests publicly available package versions — Lineaje-rebuilt (premium) packages are excluded. Default true."
+    required: false
+    default: "true"
+
+  # ── Service endpoint overrides ──────────────────────────────────────────────-
+  identity_url:
+    description: "Override identity service base URL — token exchange (config key: LineajeAuthService)"
+    required: false
+    default: ''
+  scim_url:
+    description: "Override SCIM service base URL — scan job polling (config key: SCIMHost)"
+    required: false
+    default: ''
+  scm_url:
+    description: "Override SCM service base URL (config key: SCMHost)"
+    required: false
+    default: ''
+  notification_url:
+    description: "Override notification service base URL (config key: NotificationServiceHost)"
+    required: false
+    default: ''
+  data_service_url:
+    description: "Override data service base URL — vulnerability summary (config key: GraphQLServiceHost)"
+    required: false
+    default: ''
+  gpt_service_url:
+    description: "Override GPT service base URL — fix plan (config key: GPTServiceHost)"
+    required: false
+    default: ''
+
+  # ── Scan behaviour ───────────────────────────────────────────────────────────
+  fast_scan:
+    description: "Enable fast scan mode (true | false). Defaults to true. Set to false for a deeper but slower scan."
+    required: false
+    default: "true"
+  gos_mode:
+    description: "GOS premium registry mode: observe | enforce"
+    required: false
+    default: "observe"
 
 outputs:
   fix_artifact_uploaded:
@@ -92,6 +136,12 @@ outputs:
   patched_dockerfile:
     description: "Absolute path to the patched Dockerfile on the runner (image scan + fix_plan only). Empty string otherwise."
     value: ${{ steps.lineaje_scan.outputs.patched_dockerfile }}
+  ech_count:
+    description: "Combined count of Exploited + Critical + High vulnerabilities (ECH). Zero means the image meets the gold criteria."
+    value: ${{ steps.lineaje_scan.outputs.ech_count }}
+  premium_only:
+    description: "True when a fix plan was produced and every available fix is premium type (no curated fixes). False otherwise."
+    value: ${{ steps.lineaje_scan.outputs.premium_only }}
 
 runs:
   using: "composite"
@@ -105,9 +155,14 @@ runs:
           echo "[error] 'image' input is required for image scan"
           exit 1
         fi
-        if [ "${{ inputs.post_scan }}" = "fix_plan" ]; then
+        if [ "${{ inputs.post_scan }}" = "fix_plan_gos_compat" ]; then
+          echo "[error] post_scan=fix_plan_gos_compat is only supported for source scans"
+          echo "         (veecli fix patches dependency manifests in a checked-out repo)"
+          exit 1
+        fi
+        if [ "${{ inputs.post_scan }}" != "scan_only" ]; then
           if [ -z "${{ inputs.metafiles }}" ]; then
-            echo "[error] 'metafiles' input is required for image scan with post_scan=fix_plan (path to Dockerfile)"
+            echo "[error] 'metafiles' input is required for image scan with post_scan=${{ inputs.post_scan }} (path to Dockerfile)"
             exit 1
           fi
           if [ ! -f "${{ inputs.metafiles }}" ]; then
@@ -122,12 +177,24 @@ runs:
       shell: bash
       run: |
         if [ -z "${{ inputs.language }}" ]; then
-          echo "[error] 'language' input is required for source scan (java | python | node)"
+          echo "[error] 'language' input is required for source scan (java | python | node | dotnet | golang | rust)"
           exit 1
         fi
         if [ -z "${{ inputs.language_version }}" ]; then
           echo "[error] 'language_version' input is required for source scan"
           exit 1
+        fi
+        if [ "${{ inputs.post_scan }}" = "fix_plan_gos_compat" ] \
+          && [ "${{ inputs.language }}" != "python" ] \
+          && [ "${{ inputs.language }}" != "node" ]; then
+          echo "[error] post_scan=fix_plan_gos_compat is only supported for Python and Node.js source scans"
+          exit 1
+        fi
+        if [ "${{ inputs.language }}" = "golang" ] && [ "${{ inputs.post_scan }}" != "scan_only" ]; then
+          echo "[warn] ${{ inputs.post_scan }} is not yet supported for Go — falling back to scan_only"
+          echo "POST_SCAN_EFFECTIVE=scan_only" >> "$GITHUB_ENV"
+        else
+          echo "POST_SCAN_EFFECTIVE=${{ inputs.post_scan }}" >> "$GITHUB_ENV"
         fi
 
     # ── 2. Download and extract veecli ────────────────────────────────────────
@@ -142,10 +209,11 @@ runs:
           exit 0
         fi
 
-        curl -fL https://downloads.prod.veedna.com/veecli_latest.tar.gz -o veecli.tar.gz
-        tar -xzf veecli.tar.gz
+        EXTRACT_DIR=$(mktemp -d /tmp/veecli-extract-XXXXXX)
+        curl -fL https://downloads.prod.veedna.com/veecli_latest.tar.gz -o "$EXTRACT_DIR/veecli.tar.gz"
+        tar -xzf "$EXTRACT_DIR/veecli.tar.gz" -C "$EXTRACT_DIR"
 
-        VEECLI_BIN=$(find . -name 'veecli' -not -name '*.tar.gz' -type f | head -1)
+        VEECLI_BIN=$(find "$EXTRACT_DIR" -name 'veecli' -not -name '*.tar.gz' -type f | head -1)
         if [ -z "$VEECLI_BIN" ]; then
           echo "[error] veecli binary not found after extraction"
           exit 1
@@ -153,7 +221,7 @@ runs:
         chmod +x "$VEECLI_BIN"
         echo "VEECLI_PATH=$(realpath "$VEECLI_BIN")" >> "$GITHUB_ENV"
 
-        CONFIG_ORIG=$(find . -name 'config-orig.json' -type f | head -1)
+        CONFIG_ORIG=$(find "$EXTRACT_DIR" -name 'config-orig.json' -type f | head -1)
         if [ -z "$CONFIG_ORIG" ]; then
           echo "[error] config-orig.json not found after extraction"
           exit 1
@@ -172,7 +240,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: /opt/veecli/third_party/linux
-        key: veecli-runtimes-${{ inputs.language }}-${{ inputs.language_version }}
+        key: veecli-runtimes-${{ inputs.language }}-${{ inputs.language_version }}-cdxgomod-1.10.0-3-lineaje
 
     # ── 4b. Install dotnet ────────────────────────────────────────────────────
     - name: Install dotnet
@@ -192,12 +260,55 @@ runs:
         mkdir -p /opt/veecli/third_party/linux/cyclonedx-dotnet
         /opt/veecli/third_party/linux/dotnet/dotnet tool install \
           --tool-path /opt/veecli/third_party/linux/cyclonedx-dotnet \
-          --version 2.7.0 CycloneDX
+          --version 5.5.0 CycloneDX
         popd > /dev/null
+
+        sudo tee -a /etc/profile.d/lineaje-env.sh >/dev/null <<'EOF'
+
+        # .NET
+        export DOTNET_ROOT=/opt/veecli/third_party/linux/dotnet
+        export DOTNET_CLI_HOME=/opt/veecli/third_party/linux/dotnet
+        export PATH="$PATH:/opt/veecli/third_party/linux/dotnet:/opt/veecli/third_party/linux/dotnet/tools"
+        EOF
+
         echo "DOTNET_ROOT=/opt/veecli/third_party/linux/dotnet" >> "$GITHUB_ENV"
         echo "DOTNET_CLI_HOME=/opt/veecli/third_party/linux/dotnet" >> "$GITHUB_ENV"
         echo "/opt/veecli/third_party/linux/dotnet" >> "$GITHUB_PATH"
         echo "/opt/veecli/third_party/linux/dotnet/tools" >> "$GITHUB_PATH"
+
+    # ── 4c. Install rust ───────────────────────────────────────────────────────
+    - name: Install rust
+      if: inputs.scan_type == 'source' && inputs.language == 'rust' && env.VEECLI_ALREADY_SETUP != 'true'
+      shell: bash
+      run: |
+        pushd /opt/veecli > /dev/null
+        export RUSTUP_HOME=/opt/veecli/third_party/linux/rustup
+        export CARGO_HOME=/opt/veecli/third_party/linux/cargo
+
+        curl -s https://sh.rustup.rs -o rust.sh
+        bash rust.sh -y -q --default-toolchain none > /dev/null 2>&1
+        rm rust.sh
+
+        "$CARGO_HOME/bin/rustup" toolchain install "${{ inputs.language_version }}" --profile minimal
+        "$CARGO_HOME/bin/rustup" default "${{ inputs.language_version }}"
+
+        "$CARGO_HOME/bin/cargo" install -q --root "$CARGO_HOME" cargo-lock --features=cli
+
+        # Installing coldsnap for scanning AMIs
+        # https://github.com/awslabs/coldsnap
+        "$CARGO_HOME/bin/cargo" install --locked --root "$CARGO_HOME" coldsnap
+        popd > /dev/null
+
+        sudo tee -a /etc/profile.d/lineaje-env.sh >/dev/null <<'EOF'
+
+        # Rust / Cargo
+        export RUSTUP_HOME=/opt/veecli/third_party/linux/rustup
+        export CARGO_HOME=/opt/veecli/third_party/linux/cargo
+        EOF
+
+        echo "RUSTUP_HOME=/opt/veecli/third_party/linux/rustup" >> "$GITHUB_ENV"
+        echo "CARGO_HOME=/opt/veecli/third_party/linux/cargo" >> "$GITHUB_ENV"
+        echo "/opt/veecli/third_party/linux/cargo/bin" >> "$GITHUB_PATH"
 
     # ── 5. Run pre.sh ─────────────────────────────────────────────────────────
     - name: Run pre.sh
@@ -260,6 +371,7 @@ runs:
         echo "SRC_URL=${{ github.server_url }}/${{ github.repository }}" >> "$GITHUB_ENV"
         echo "MATCHING_REF=${{ inputs.matching_ref || github.head_ref || github.ref_name }}" >> "$GITHUB_ENV"
         echo "OUTPUT_DIR=${{ inputs.output_dir }}" >> "$GITHUB_ENV"
+        echo "OUTPUT_FIX_DIR=${{ inputs.output_dir }}/fix" >> "$GITHUB_ENV"
 
     # ── 11. Run Lineaje scan ──────────────────────────────────────────────────
     - name: Lineaje scan
@@ -267,6 +379,7 @@ runs:
       shell: bash
       env:
         REFRESH_TOKEN: ${{ inputs.lineaje_cli_token }}
+        PIP_EXTRA_INDEX_URL: ${{ inputs.pip_extra_index_url }}
       run: |
         if [ -z "$REFRESH_TOKEN" ]; then
           echo "[error] lineaje_cli_token input is required"
@@ -287,6 +400,16 @@ runs:
           SCAN_ARGS+=(--org-name "${{ inputs.org_name }}")
         fi
 
+        # Service endpoint overrides — only forwarded when set, so an unset input
+        # leaves the config-orig.json value untouched. These are baked into
+        # config.json by build_config because veecli reads several of them itself.
+        [ -n "${{ inputs.identity_url }}" ]     && SCAN_ARGS+=(--auth-service      "${{ inputs.identity_url }}")
+        [ -n "${{ inputs.scim_url }}" ]         && SCAN_ARGS+=(--scim-host         "${{ inputs.scim_url }}")
+        [ -n "${{ inputs.scm_url }}" ]          && SCAN_ARGS+=(--scm-host          "${{ inputs.scm_url }}")
+        [ -n "${{ inputs.notification_url }}" ] && SCAN_ARGS+=(--notification-host "${{ inputs.notification_url }}")
+        [ -n "${{ inputs.data_service_url }}" ] && SCAN_ARGS+=(--data-host         "${{ inputs.data_service_url }}")
+        [ -n "${{ inputs.gpt_service_url }}" ]  && SCAN_ARGS+=(--gpt-host          "${{ inputs.gpt_service_url }}")
+
         if [ "${{ inputs.scan_type }}" = "image" ]; then
           SCAN_ARGS+=(
             --image             "${{ inputs.image }}"
@@ -303,16 +426,47 @@ runs:
           )
         fi
 
-        if [ "${{ inputs.post_scan }}" = "scan_only" ]; then
+        # POST_SCAN_EFFECTIVE is set by step 1b (source scans) and may differ from
+        # inputs.post_scan — Go falls back to scan_only. Image scans never set it.
+        EFFECTIVE="${POST_SCAN_EFFECTIVE:-${{ inputs.post_scan }}}"
+
+        if [ "$EFFECTIVE" = "scan_only" ]; then
           SCAN_ARGS+=(--skip-fix-plan)
+        elif [ "$EFFECTIVE" = "fix_plan_gos_compat" ]; then
+          SCAN_ARGS+=(--gos-fix-plan --output-fix-dir "$OUTPUT_FIX_DIR")
+          if [ "${{ inputs.connect_to_fortknox }}" = "false" ]; then
+            SCAN_ARGS+=(--no-connect-to-fortknox)
+          fi
         fi
 
-        python3 -u "${{ github.action_path }}/lineaje_scan_gh.py" "${SCAN_ARGS[@]}"
+        if [ "${{ inputs.fast_scan }}" = "true" ]; then
+          SCAN_ARGS+=(--fast-scan)
+        fi
+
+        SCAN_ARGS+=(--gos-mode "${{ inputs.gos_mode }}")
+
+        # Merge stdout+stderr before relaying complete lines to both the console and
+        # the scan log. Unlike tee's arbitrary byte chunks, this keeps each GitHub
+        # Actions log record intact. PIPESTATUS[0] preserves the Python exit code.
+        SCAN_LOG="/tmp/lineaje-scan.log"
+        : > "$SCAN_LOG"
+        python3 -u "${{ github.action_path }}/lineaje_scan_gh.py" "${SCAN_ARGS[@]}" 2>&1 |
+          while IFS= read -r line || [ -n "$line" ]; do
+            printf '%s\n' "$line"
+            printf '%s\n' "$line" >> "$SCAN_LOG"
+          done
+        SCAN_EXIT=${PIPESTATUS[0]}
 
         # Detect fix plan artifact
         ARTIFACT_FOUND=false
         PATCHED_DOCKERFILE=""
-        if [ "${{ inputs.post_scan }}" != "scan_only" ]; then
+        if [ "$EFFECTIVE" = "fix_plan_gos_compat" ]; then
+          # veecli fix writes patched manifests into OUTPUT_FIX_DIR preserving the
+          # repo's directory layout, so search recursively rather than at depth 1.
+          if [ -d "$OUTPUT_FIX_DIR" ] && [ -n "$(find "$OUTPUT_FIX_DIR" -type f -print -quit)" ]; then
+            ARTIFACT_FOUND=true
+          fi
+        elif [ "$EFFECTIVE" != "scan_only" ]; then
           if [ "${{ inputs.scan_type }}" = "image" ]; then
             PATCHED_DOCKERFILE=$(find "$OUTPUT_DIR" -maxdepth 1 -name 'Dockerfile*' | head -1)
             [ -n "$PATCHED_DOCKERFILE" ] && ARTIFACT_FOUND=true
@@ -325,8 +479,23 @@ runs:
             done
           fi
         fi
+
+        # Parse E+C+H counts and sum them — gold criteria is ECH = 0
+        _E=$(awk '/[[:space:]]Exploited:/{print $NF; exit}' "$SCAN_LOG" 2>/dev/null); _E=${_E:-0}
+        _C=$(awk '/[[:space:]]Critical:/{print $NF; exit}'  "$SCAN_LOG" 2>/dev/null); _C=${_C:-0}
+        _H=$(awk '/[[:space:]]High:/{print $NF; exit}'      "$SCAN_LOG" 2>/dev/null); _H=${_H:-0}
+        ECH_COUNT=$(( _E + _C + _H ))
+        echo "ech_count: ${ECH_COUNT}  (Exploited=${_E} Critical=${_C} High=${_H})"
+        PREMIUM_ONLY=$(awk '/[[:space:]]Premium only:/{print $NF; exit}' "$SCAN_LOG" 2>/dev/null); PREMIUM_ONLY=${PREMIUM_ONLY:-false}
+        rm -f "$SCAN_LOG"
+
         echo "fix_artifact_uploaded=$ARTIFACT_FOUND" >> "$GITHUB_OUTPUT"
         echo "patched_dockerfile=$PATCHED_DOCKERFILE" >> "$GITHUB_OUTPUT"
+        echo "post_scan_effective=$EFFECTIVE" >> "$GITHUB_OUTPUT"
+        echo "ech_count=${ECH_COUNT}" >> "$GITHUB_OUTPUT"
+        echo "premium_only=${PREMIUM_ONLY}" >> "$GITHUB_OUTPUT"
+
+        [ "$SCAN_EXIT" -eq 0 ] || exit "$SCAN_EXIT"
 
     # ── 12. Upload fix plan artifact (image scan: patched Dockerfile) ─────────
     - name: Upload patched Dockerfile
@@ -339,7 +508,7 @@ runs:
 
     # ── 13. Upload fix plan artifact (source scan: pom.xml, requirements.txt, etc.)
     - name: Upload fix plan artifacts
-      if: inputs.scan_type == 'source' && steps.lineaje_scan.outputs.fix_artifact_uploaded == 'true'
+      if: inputs.scan_type == 'source' && steps.lineaje_scan.outputs.post_scan_effective == 'fix_plan' && steps.lineaje_scan.outputs.fix_artifact_uploaded == 'true'
       uses: actions/upload-artifact@v4
       with:
         name: lineaje-fix-plan
@@ -352,4 +521,26 @@ runs:
           ${{ inputs.output_dir }}/pyproject.toml
           ${{ inputs.output_dir }}/package.json
           ${{ inputs.output_dir }}/package-lock.json
+        if-no-files-found: ignore
+
+    # ── 14. Upload raw fix plan response (fix_plan and fix_plan_gos_compat) ─────
+    - name: Upload raw fix plan
+      if: steps.lineaje_scan.outputs.post_scan_effective == 'fix_plan' || steps.lineaje_scan.outputs.post_scan_effective == 'fix_plan_gos_compat'
+      uses: actions/upload-artifact@v4
+      with:
+        name: lineaje-raw-fix-plan
+        path: ${{ inputs.output_dir }}/raw-fix-plan.json
+        if-no-files-found: ignore
+
+    # ── 15. Upload GOS fix artifacts (source scan: whatever veecli fix wrote) ──
+    # Unlike step 13's fixed filename list, veecli fix mirrors the repo layout into
+    # the fix dir, so the whole directory is uploaded.
+    - name: Upload GOS fix artifacts
+      if: steps.lineaje_scan.outputs.post_scan_effective == 'fix_plan_gos_compat' && steps.lineaje_scan.outputs.fix_artifact_uploaded == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: lineaje-fix-plan
+        path: |
+          ${{ inputs.output_dir }}/fix
+          !${{ inputs.output_dir }}/fix/**/node_modules/**
         if-no-files-found: ignore
