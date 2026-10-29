@@ -1,20 +1,25 @@
 # Lineaje Scan Action
 
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-Lineaje%20Scan-2ea44f?logo=github)](https://github.com/marketplace/actions/lineaje-scan)
+[![Tests](https://github.com/lineaje-actions/lineaje-actions/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/lineaje-actions/lineaje-actions/actions/workflows/tests.yml)
+[![Latest release](https://img.shields.io/github/v/release/lineaje-actions/lineaje-actions)](https://github.com/lineaje-actions/lineaje-actions/releases/latest)
+[![License](https://img.shields.io/github/license/lineaje-actions/lineaje-actions)](LICENSE)
+
 Scan container images and source repositories for vulnerabilities directly in GitHub Actions using [Lineaje](https://www.lineaje.com/).
 
 The action installs the required scanner and language runtime, submits the scan, waits for analysis, and prints an Exploited, Critical, and High vulnerability summary in the job log. Optional post-scan modes can also generate patched artifacts:
 
 - **Image scan** → patched `Dockerfile`
-- **Supported source scan with `fix_plan`** → patched dependency manifest (`pom.xml`, `build.gradle`, `requirements.txt`, `package.json`, etc.)
+- **Supported source scan with `fix_plan`** → patched dependency manifest (`pom.xml`, `build.gradle`, `requirements.txt`, `package.json`, `go.mod`, `Cargo.toml`, etc.)
 - **Any `fix_plan` or `fix_plan_gos_compat` run** → complete fix-plan response as `raw-fix-plan.json`
-- **Python or Node.js source scan with `fix_plan_gos_compat`** → Fortknox package availability and installation compatibility checks, with verified candidate manifests uploaded as artifacts
+- **Python, Node.js, Java, .NET, Go or Rust source scan with `fix_plan_gos_compat`** → Fortknox package availability and installation compatibility checks, with verified candidate manifests uploaded as artifacts
 
 ### Compatibility at a glance
 
 | Scan target | Supported ecosystems | `scan_only` | `fix_plan` | `fix_plan_gos_compat` |
 |---|---|:---:|:---:|:---:|
 | Container image | Any containerized workload | ✓ | ✓ | — |
-| Source repository | Java, Python, Node.js, .NET, Go, Rust | ✓ | Java, Python, Node.js, .NET, Rust | Python, Node.js |
+| Source repository | Java, Python, Node.js, .NET, Go, Rust | ✓ | Java, Python, Node.js, .NET, Go, Rust | Java, Python, Node.js, .NET, Go, Rust |
 
 Linux runners are required. For image scans, rebuild from the patched Dockerfile and scan the rebuilt image to verify fixes — see [Rebuild & rescan workflow](#rebuild--rescan-workflow).
 
@@ -35,6 +40,7 @@ Linux runners are required. For image scans, rebuild from the patched Dockerfile
 - [Registry authentication](#registry-authentication)
 - [Supported language versions](#supported-language-versions)
 - [Caching](#caching)
+- [Testing](#testing)
 - [Versioning & pinning](#versioning--pinning)
 
 ---
@@ -329,8 +335,8 @@ jobs:
 | `project_name` | no | repository name | Lineaje project name |
 | `project_version` | no | `<scan_type>-<run_number>-<run_attempt>` | Lineaje project version |
 | `version_prefix` | no | _(none)_ | Short label prepended to the auto-generated version (e.g. `nginx` → `nginx-image-42-1`). Useful when scanning multiple images in one job. |
-| `output_dir` | no | `/tmp/lineaje-scan-output` | Directory where scan output is written |
-| `post_scan` | no | `scan_only` | `scan_only`, `fix_plan`, or `fix_plan_gos_compat`. The `fix_plan_gos_compat` mode is limited to Python and Node.js source scans. See [post_scan modes](#post_scan-modes). |
+| `output_dir` | no | `/tmp/lineaje-scan-output` | Directory where scan output is written; cleared before each invocation. Use distinct paths to retain local output from multiple scans in one job. |
+| `post_scan` | no | `scan_only` | `scan_only`, `fix_plan`, or `fix_plan_gos_compat`. The `fix_plan_gos_compat` mode is limited to Python, Node.js, Java, .NET, Go and Rust source scans. See [post_scan modes](#post_scan-modes). |
 | `fast_scan` | no | `true` | Enable fast scan mode. Set to `false` for a deeper but slower scan. |
 | `gos_mode` | no | `observe` | GOS premium registry mode: `observe` or `enforce` |
 | `connect_to_fortknox` | no | `true` | `fix_plan_gos_compat` only — when `false`, the compat check only ever suggests publicly available package versions; Lineaje-rebuilt packages are excluded. See [`fix_plan_gos_compat`](#fix_plan_gos_compat). |
@@ -361,19 +367,36 @@ jobs:
 |---|---|---|
 | `fix_artifact_uploaded` | `'true'` \| `'false'` | Whether a patched artifact was produced and uploaded. The separate raw fix-plan response does not affect this output. |
 | `patched_dockerfile` | `string` | Absolute path to the patched Dockerfile on the runner (image scan + `fix_plan` only). Empty string otherwise. Use directly with `docker build -f`. |
+| `sbom_id` | `string` | Full Lineaje SBOM identifier produced by the scan. Empty if the scan did not produce one. |
 | `ech_count` | `number` | Combined count of Exploited + Critical + High vulnerabilities. Missing or unparsable counts default to zero, so check scan warnings before treating zero as a clean result. |
 | `premium_only` | `'true'` \| `'false'` | `true` when a fix plan was produced and every fix is **premium** type — fixes that must be requested from Lineaje before they become available. `false` when at least one **curated** fix exists (already available as-is and can be applied immediately by rebuilding), or when no fix plan was produced. |
+
+Reference the SBOM ID from a step with an `id`:
+
+```yaml
+- name: Lineaje scan
+  id: lineaje
+  uses: lineaje-actions/lineaje-actions@v1
+  with:
+    # ... scan inputs
+
+- name: Print SBOM ID
+  run: |
+    echo "SBOM ID: ${{ steps.lineaje.outputs.sbom_id }}"
+```
 
 Artifact contents by scan type:
 
 | Scan type | `post_scan` | Artifact name | Files |
 |---|---|---|---|
 | `image` | `fix_plan` | `patched-dockerfile` | Patched `Dockerfile` |
-| `source` (except Go) | `fix_plan` | `lineaje-fix-plan` | Patched dependency manifest — `pom.xml`, `build.gradle`, `build.gradle.kts`, `requirements.txt`, `Pipfile`, `pyproject.toml`, `package.json`, `package-lock.json` (whichever applies to the project) |
+| `source` | `fix_plan` | `lineaje-fix-plan` | Patched dependency manifest — `pom.xml`, `build.gradle`, `build.gradle.kts`, `requirements.txt`, `Pipfile`, `pyproject.toml`, `package.json`, `package-lock.json`, `go.mod`, `go.sum`, `Cargo.toml`, `Cargo.lock` (whichever applies to the project) |
 | image or supported source | `fix_plan` or `fix_plan_gos_compat` | `lineaje-raw-fix-plan` | Complete fix-plan response as `raw-fix-plan.json` |
-| Python or Node.js source | `fix_plan_gos_compat` | `lineaje-fix-plan` | Fortknox-available, installation-verified candidate manifests under `<output_dir>/fix/`, with the repository layout preserved |
+| Python, Node.js, Java, .NET, Go or Rust source | `fix_plan_gos_compat` | `lineaje-fix-plan` | Fortknox-available, installation-verified candidate manifests under `<output_dir>/fix/`, with the repository layout preserved |
 
 `lineaje-raw-fix-plan` is uploaded whenever a fix-plan response is received, for both `fix_plan` and `fix_plan_gos_compat`, including responses with no available fixes.
+
+Before artifacts are uploaded, the action prints a package-status table to the job log and GitHub job summary. It includes each package's current and suggested coordinates, package type (`curated`, `premium`, or `rebuild`), and availability status.
 
 Treat the raw response as scan data: it can include component details, vulnerability information, and temporary artifact URLs. Access and retention follow the repository's GitHub Actions artifact settings.
 
@@ -395,14 +418,14 @@ Download the raw response later in the same job:
 | Value | Scan types | What happens |
 |---|---|---|
 | `scan_only` | image · source | Scan only — vulnerability summary printed, no fix plan |
-| `fix_plan` | image · source except Go | Scan → generate fix plan → upload the raw response and any patched artifact |
-| `fix_plan_gos_compat` | Python and Node.js source only | Scan → generate fix plan → check package availability in Fortknox → verify installation compatibility → upload candidate manifests |
+| `fix_plan` | image · source | Scan → generate fix plan → upload the raw response and any patched artifact |
+| `fix_plan_gos_compat` | Python, Node.js, Java, .NET, Go and Rust source only | Scan → generate fix plan → check package availability in Fortknox → verify installation compatibility → upload candidate manifests |
 
 With `fix_plan`, image scans upload a patched `Dockerfile`; supported source scans upload a patched dependency manifest (`pom.xml`, `build.gradle`, `requirements.txt`, `package.json`, etc.).
 
 ### `fix_plan_gos_compat`
 
-`fix_plan` provides the generated manifest from the fix plan. `fix_plan_gos_compat` checks whether its suggested packages are available in the Lineaje Fortknox Artifactory and whether the resulting Python or Node.js manifests install successfully. It does not modify the checked-out repository or apply the fixes to the project. Verified candidate manifests are uploaded with the repository layout preserved, so a monorepo's per-module manifests remain in their own subdirectories.
+`fix_plan` provides the generated manifest from the fix plan. `fix_plan_gos_compat` checks whether its suggested packages are available in the Lineaje Fortknox Artifactory and whether the resulting Python, Node.js, Java, .NET, Go or Rust manifests install successfully. It does not modify the checked-out repository or apply the fixes to the project. Verified candidate manifests are uploaded with the repository layout preserved, so a monorepo's per-module manifests remain in their own subdirectories.
 
 Because plan generation and Fortknox availability processing run asynchronously, this mode takes noticeably longer than `fix_plan`: the action waits for the fix plan, waits for candidate-manifest tasks, and then runs installation verification before uploading the results.
 
@@ -419,8 +442,8 @@ Because plan generation and Fortknox availability processing run asynchronously,
 
 Notes:
 
-- **Python and Node.js source scans only.** Other languages and image scans fail validation up front. Use `fix_plan` for image scans and supported source ecosystems; Go supports `scan_only` only.
-- **Python and Node.js candidate manifests are installation-verified before being uploaded.** Python installs discovered `requirements.txt` files in a temporary virtual environment. Node.js runs `npm install` for discovered `package.json` files using the generated GOS npm configuration and a temporary cache. Only the verifier matching the `language` input runs.
+- **Python, Node.js, Java, .NET, Go and Rust source scans only.** Other languages and image scans fail validation up front. Use `fix_plan` for image scans and supported source ecosystems.
+- **Python, Node.js, Java, .NET, Go and Rust candidate manifests are installation-verified before being uploaded.** Python installs discovered `requirements.txt` files in a temporary virtual environment. Node.js runs `npm install` for discovered `package.json` files using the generated GOS npm configuration and a temporary cache. Java runs `mvn test-compile` (resolve + compile, no tests) against each project's root `pom.xml` using the generated GOS Maven configuration and a disposable local repository, preferring a project's own `./mvnw` wrapper when present. Gradle projects (`build.gradle`/`build.gradle.kts`) are verified the same way with `compileJava compileTestJava` against each root build, using a generated init script for the GOS registry, a shared Gradle user home, and the project's own `./gradlew` when present (otherwise a bundled Gradle chosen for the JDK). Android builds are skipped with a warning. Go runs `go build -mod=mod ./...` for each patched `go.mod` (module mode with `GOTOOLCHAIN=local`; any `vendor/` is ignored, so re-run `go mod vendor` after applying a patch). Go is curated-only — it never connects to Fortknox, so Lineaje-rebuilt (`-lineaje-N`) candidates are dropped from the plan before submission, whatever `connect_to_fortknox` is set to. .NET runs `dotnet restore` (restore only, no build) for each patched project file — and, when a central `Directory.Packages.props` / `Directory.Build.props` is patched, every project beneath it — using the generated GOS NuGet configuration and a shared packages cache; locked-mode restore is not used, so a patched version bump is not rejected for disagreeing with an existing `packages.lock.json`. Only the verifier matching the `language` input runs.
 - Verified candidate manifests are written to `<output_dir>/fix/` on the runner and uploaded as the `lineaje-fix-plan` artifact. The action does not write them back into the checked-out repository.
 - To consume the fixes at build time, point your package manager at the GOS registry — the rebuilt versions only resolve from there. `gos_mode` controls whether that registry is used in `observe` or `enforce` mode.
 - **`connect_to_fortknox: false` excludes Lineaje-rebuilt packages entirely.** Only fixes using publicly available package versions are suggested and uploaded; any patch that would have needed a Lineaje-rebuilt (premium) package is dropped.
@@ -554,7 +577,7 @@ Pass the **major version** via `language_version`. Maven and Gradle are bundled 
 | `24` | OpenJDK 24.0.2 |
 | `25` | OpenJDK 25.0.2 (LTS) |
 
-**Maven:** 3.8.9 · **Gradle:** 4.9, 5.5.1, 5.6.4, 6.3, 6.9.1, 7.4.2, 7.5.1, 7.6.1, 8.0.2, 8.1.1, 8.2, 8.4, 8.6, 8.9
+**Maven:** 3.8.9 · **Gradle:** 4.x, 5.x, 6.x, 7.x, 8.x, 9.x
 
 ### Python
 
@@ -590,8 +613,6 @@ Pass the **major version** via `language_version` (e.g. `18`).
 
 Pass the **minor version** via `language_version` (e.g. `1.21`). Both module-mode and vendor-mode repositories are supported.
 
-> **Note:** `post_scan: fix_plan` is not yet supported for Go — the action automatically falls back to `scan_only` when it is set. `fix_plan_gos_compat` supports only Python and Node.js source scans.
-
 | `language_version` | Go version |
 |---|---|
 | `1.18` | 1.18.10 |
@@ -610,6 +631,8 @@ Pass the **SDK channel** via `language_version` (e.g. `8.0`). Unlike the pinned 
 
 Supported: `6.0` · `7.0` · `8.0` · `9.0` · `10.0`
 
+`fix_plan_gos_compat` is supported for .NET: the verify hook restores the patched project files against `nuget.org` plus the Fortknox NuGet feed, so candidate manifests are confirmed installable before upload. See [`fix_plan_gos_compat`](#fix_plan_gos_compat).
+
 ### Rust
 
 Pass a `rustup`-resolvable toolchain version via `language_version` (e.g. `1.75.0`) — there's no fixed version list, `rustup toolchain install` resolves it directly.
@@ -619,6 +642,24 @@ Pass a `rustup`-resolvable toolchain version via `language_version` (e.g. `1.75.
 ## Caching
 
 Language runtimes are cached per `language` + `language_version` via `actions/cache`. On a cache hit the download is skipped entirely, cutting setup time to seconds.
+
+---
+
+## Testing
+
+The pull-request test workflow is credential-free. It covers the Python polling and fix-plan state machines, template and credential-file generation, action input hardening, and the dependency verifier with fake package-manager executables.
+
+Run it locally with:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+pytest -q
+shellcheck lineaje-verify.sh
+```
+
+Full scans require a real `veecli` binary and Lineaje token. Use the **Lineaje Scan** manual workflow for live image, source, and fix-plan smoke tests; live credentials are never exposed to pull-request jobs.
 
 ---
 

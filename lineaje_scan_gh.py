@@ -99,8 +99,8 @@ MAVEN_URL = f"https://archive.apache.org/dist/maven/maven-3/{MAVEN_VERSION}/bina
 MAVEN_DIR = f"maven-{MAVEN_VERSION}"
 
 GRADLE_VERSIONS = [
-    "8.9", "8.6", "8.4", "8.2", "8.1.1", "8.0.2",
-    "7.6.1", "7.5.1", "7.4.2",
+    "9.3.0", "9.2.1", "8.14.4", "8.14", "8.12", "8.9", "8.6", "8.5", "8.4", "8.2", "8.1.1", "8.0.2",
+    "7.6.6", "7.5.1", "7.4.2",
     "6.9.1", "6.3",
     "5.6.4", "5.5.1",
     "4.9",
@@ -157,6 +157,18 @@ CYCLONEDX_GOMOD_REPO   = "lineaje-labs/cyclonedx-gomod"
 def log(level: str, msg: str):
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
     print(f"[{ts}] [{level}] {msg}", flush=True)
+
+
+def _step_summary(markdown: str):
+    """Append a line to the run's job summary. No-op outside GitHub Actions."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path, "a") as fh:
+            fh.write(markdown.rstrip("\n") + "\n")
+    except OSError as e:
+        log("warn", f"Could not write step summary: {e}")
 
 
 # ── Java / Maven / Gradle runtime setup ───────────────────────────────────────
@@ -286,6 +298,16 @@ def setup_java_runtime(java_version: str):
             else:
                 log("warn", f"gradle binary not found after extracting {filename}")
             archive.unlink(missing_ok=True)
+
+    # Expose the requested JDK to veecli's Maven/Gradle subprocesses (and ./mvnw)
+    java_home = next((THIRD_PARTY / d for d, _, _ in jdk_releases
+                      if (THIRD_PARTY / d / "bin" / "java").exists()), None)
+    if java_home:
+        os.environ["JAVA_HOME"] = str(java_home)
+        os.environ["PATH"] = str(java_home / "bin") + os.pathsep + os.environ.get("PATH", "")
+        log("info", f"JAVA_HOME={java_home}")
+    else:
+        log("warn", f"No installed JDK found for Java {java_version} — JAVA_HOME not set")
 
     log("info", "Java runtime setup complete")
 
@@ -672,6 +694,10 @@ def build_config(config_orig_path: str, refresh_token: str, output_path: str, ho
         if value:
             config_orig[key] = value.rstrip("/")
 
+    # veecli does not mint a token from the refresh token alone: with an empty
+    # AccessToken / expired TimeOfExpiration it falls into a device-code flow and
+    # fails. So seed config.json with a valid exchanged token; veecli's switch-org
+    # during collect then overwrites it, and main() reads the result back.
     auth_service = config_orig.get("LineajeAuthService", "").rstrip("/")
     if not auth_service:
         sys.exit("[error] LineajeAuthService not found in config-orig.json (and --auth-service not supplied)")
@@ -782,6 +808,69 @@ def get_company_id_from_token(token: str) -> str:
         return ""
 
 
+def get_tenant_id_from_token(token: str) -> str:
+    try:
+        part = token.split(".")[1]
+        part += "=" * (4 - len(part) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(part))
+        return payload.get("user_metadata", {}).get("tenant_id", "") or ""
+    except Exception as e:
+        log("warn", f"Could not decode tenant_id from token: {e}")
+        return ""
+
+
+def validate_org_matches_token(auth_service: str, token: str, org_name: str):
+    """Fail the scan unless the token's tenant_id belongs to the org named org_name.
+
+    org_name is what veecli is told to scan under, but the token decides whose
+    tenant the results actually land in — a mismatch (wrong refresh token for
+    the org) would silently upload to the wrong tenant. The org list maps
+    name -> uniqueOrgId, which is the same value as the token's
+    user_metadata.tenant_id. Names are not guaranteed unique, so this passes if
+    ANY org with that name has the token's tenant id. Runs after collect, on
+    the token veecli wrote to config.json (post switch-org). org_name is required.
+    """
+    tenant_id = get_tenant_id_from_token(token)
+    if not tenant_id:
+        sys.exit("[error] Access token has no user_metadata.tenant_id — cannot verify org_name")
+
+    url = f"{auth_service.rstrip('/')}/lineajeidentity/api/v1/org/list"
+    headers = {"accept": "application/json", "authorization": f"Bearer {token}"}
+    orgs, page = [], 0
+    while True:
+        try:
+            resp = requests.get(
+                url, headers=headers, timeout=30,
+                params={"page": page, "pageable": "false", "size": 2000},
+            )
+        except requests.RequestException as e:
+            sys.exit(f"[error] Failed to reach identity service to verify org_name: {e}")
+        if resp.status_code != 200:
+            sys.exit(f"[error] Org list returned {resp.status_code} while verifying org_name: {resp.text[:200]}")
+        try:
+            data = resp.json()
+        except ValueError:
+            sys.exit("[error] Org list response was not JSON while verifying org_name")
+        orgs.extend(data.get("results") or [])
+        page += 1
+        if page >= int(data.get("total_pages") or 1):
+            break
+
+    wanted = org_name.strip().casefold()
+    named = [o for o in orgs if (o.get("name") or "").strip().casefold() == wanted]
+    if not named:
+        sys.exit(f"[error] org_name '{org_name}' was not found among the organizations this token can see")
+    if any(o.get("uniqueOrgId") == tenant_id for o in named):
+        log("info", f"org_name '{org_name}' matches token tenant_id {tenant_id}")
+        return
+    ids = ", ".join(sorted({o.get("uniqueOrgId", "?") for o in named}))
+    sys.exit(
+        f"[error] org_name '{org_name}' does not match the token's tenant: "
+        f"token tenant_id={tenant_id}, but '{org_name}' is {ids}. "
+        f"Use a refresh token issued for that organization."
+    )
+
+
 # ── veecli config patching ────────────────────────────────────────────────────
 
 def patch_runtimes_config(veecli_path: str, java_major: str):
@@ -861,6 +950,84 @@ def patch_tools_config_maven(veecli_path: str):
         json.dump(cfg, f, indent=4)
 
     log("info", f"tools-config.json: {patched} Maven entr{'y' if patched == 1 else 'ies'} updated to {MAVEN_VERSION}")
+
+
+def patch_tools_config_gradle(veecli_path: str, java_major: str):
+    """Point every Gradle entry's runtime_config at the JDK we actually installed.
+
+    veecli ships tools-config.json with each GradleProvider entry bound to
+    runtime_config java-jdk-17.0.18, but we only install the requested JDK. With
+    that runtime missing veecli logs "gradle could not be initialized from the
+    specified tool provider configuration" and falls back to whatever gradle is
+    on the runner's PATH (observed: /usr/share/gradle-9.8.1, which broke
+    `gradle properties` on a project using name.remal.sonarlint and left the
+    SBOM with zero resolved components). Must run after patch_runtimes_config,
+    which repoints the runtime entry's path at the installed dir.
+    """
+    veecli_dir = Path(veecli_path).parent
+    tools_path = veecli_dir / "third_party" / "tools-config.json"
+    runtimes_path = veecli_dir / "third_party" / "runtimes-config.json"
+    linux_dir = veecli_dir / "third_party" / "linux"
+
+    if not tools_path.exists() or not runtimes_path.exists():
+        log("warn", "tools-config.json/runtimes-config.json not found — skipping Gradle patch")
+        return
+
+    installed = sorted(
+        d.name for d in linux_dir.iterdir()
+        if d.is_dir() and re.match(rf"openjdk-{java_major}[\._]", d.name)
+    ) if linux_dir.exists() else []
+    if not installed:
+        log("warn", f"No installed JDK found for Java {java_major} — skipping Gradle patch")
+        return
+
+    with runtimes_path.open() as f:
+        runtimes = json.load(f)
+    runtime = next(
+        (r for r in runtimes.get("runtimes", [])
+         if r.get("provider") == "JavaRuntimeProvider"
+         and r.get("path", "").endswith(f"/{installed[0]}")),
+        None,
+    )
+    if not runtime:
+        log("warn", f"No runtimes-config.json entry for {installed[0]} — skipping Gradle patch")
+        return
+
+    with tools_path.open() as f:
+        cfg = json.load(f)
+
+    runtime_config = {
+        "name": runtime["name"],
+        "version": runtime["version"],
+        "platform": runtime.get("platform", "linux"),
+    }
+    tools = cfg.get("tools", [])
+    gradle_entries = [t for t in tools if t.get("provider") == "GradleProvider"]
+
+    # veecli's bundled config skips some versions we install (e.g. 8.5). Register
+    # them, else a project pinned to that version has no matching tool entry.
+    known = {e.get("version") for e in gradle_entries}
+    if gradle_entries:
+        for gv in GRADLE_VERSIONS:
+            if gv in known:
+                continue
+            added = dict(gradle_entries[0])
+            added["version"] = gv
+            added["path"] = f"third_party/linux/gradle-{gv}/bin/gradle"
+            tools.append(added)
+            gradle_entries.append(added)
+            log("info", f"tools-config.json: added missing Gradle {gv} entry")
+
+    patched = 0
+    for entry in gradle_entries:
+        entry["runtime_config"] = dict(runtime_config)
+        patched += 1
+
+    with tools_path.open("w") as f:
+        json.dump(cfg, f, indent=4)
+
+    log("info", f"tools-config.json: {patched} Gradle entr{'y' if patched == 1 else 'ies'} "
+                f"now use runtime {runtime['name']}")
 
 
 def patch_runtimes_config_python(veecli_path: str, python_minor: str):
@@ -1003,7 +1170,14 @@ def _gos_premium_env(token: str, gos_mode: str) -> dict:
     return {
         "GOS_PREMIUM_REGISTRY_TOKEN": token,
         "ARTIFACTORY_NPM_TOKEN": token,
+        "ARTIFACTORY_MAVEN_TOKEN": token,
+        "ARTIFACTORY_NUGET_TOKEN": token,
         "GOS_PREMIUM_NPM_REGISTRY": f"https://{gos_mode}.fortknox.v2.prod.veedna.com/artifactory/api/npm/gos-all-proxy-npm",
+        # Unlike npm's /api/npm/ wrapper (npm-specific Artifactory behaviour), a
+        # Maven-layout repo is served directly at /artifactory/<repo-key>/.
+        "GOS_PREMIUM_MAVEN_REGISTRY": f"https://{gos_mode}.fortknox.v2.prod.veedna.com/artifactory/gos-all-proxy-maven",
+        # NuGet V3 feed index for the Artifactory repo gos-all-proxy-nuget.
+        "GOS_PREMIUM_NUGET_REGISTRY": f"https://{gos_mode}.fortknox.v2.prod.veedna.com/artifactory/api/nuget/v3/gos-all-proxy-nuget/index.json",
         "GOS_PREMIUM_REGISTRY_USERNAME": "lineaje_customer@lineaje.com",
     }
 
@@ -1051,6 +1225,7 @@ def run_veecli_image(
     image_source_type: str,
     token: str,
     gos_mode: str,
+    no_lookup: bool = False,
 ) -> str:
     _ensure_executable(veecli)
     cmd = [
@@ -1061,8 +1236,9 @@ def run_veecli_image(
         "--version", version,
         "--fast-scan",
     ]
-    if org_name:
-        cmd.extend(["--org-name", org_name])
+    cmd.extend(["--org-name", org_name])
+    if no_lookup:
+        cmd.append("--no-lookup")
     if metafiles:
         cmd.extend(["--metafiles", str(Path(metafiles).resolve())])
     return _run_veecli(cmd, str(Path(veecli).parent), token, gos_mode)
@@ -1114,6 +1290,7 @@ def run_veecli_source(
     fast_scan: bool,
     token: str,
     gos_mode: str,
+    no_lookup: bool = False,
 ) -> str:
     _ensure_executable(veecli)
     cmd = [
@@ -1122,10 +1299,11 @@ def run_veecli_source(
         "-o", output_dir,
         "--verbose",
     ]
-    if org_name:
-        cmd.extend(["--org-name", org_name])
+    cmd.extend(["--org-name", org_name])
     if fast_scan:
         cmd.append("--fast-scan")
+    if no_lookup:
+        cmd.append("--no-lookup")
     return _run_veecli(cmd, str(Path(veecli).parent), token, gos_mode)
 
 
@@ -1149,6 +1327,7 @@ def run_veecli_fix(
     cmd = [
         veecli, "fix",
         "--poll-tasks",
+        "--poll",            "30",
         "--local-repo-dir",  str(Path(local_repo_dir).resolve()),
         "--output-fix-dir",  str(Path(output_fix_dir).resolve()),
         "--sbom-id",         str(sbom_id),
@@ -1339,10 +1518,9 @@ def apply_fix_left_plan(gpt_host: str, token: str, sbom_id: str, plan_details: l
 
     The service checks each component's suggested_purl against the GOS artifactory
     and queues the patch tasks that `veecli fix --poll-tasks` later waits on. The
-    plan_details entries are passed through verbatim as metadata.components —
-    what the fix plan returns is already the shape the apply call expects, so no
-    client-side filtering happens here and this action never talks to the
-    artifactory directly.
+    plan_details entries (already filtered by the caller, if at all) are passed
+    through as metadata.components — this call never talks to the artifactory
+    directly.
 
     The call is asynchronous. The first POST (no guid) returns a guid with
     "Request is being processed" and an empty task_ids; re-POSTing the same body
@@ -1351,7 +1529,8 @@ def apply_fix_left_plan(gpt_host: str, token: str, sbom_id: str, plan_details: l
     that point would leave `veecli fix --poll-tasks` with nothing to wait on.
     """
     metadata = {"components": plan_details}
-    log("info", f"Applying fix plan for {len(plan_details)} component(s) at {gpt_host}/api/v1/explain")
+    log("info", f"Applying fix plan for {len(plan_details)} component(s) at {gpt_host}/api/v1/explain "
+                f"(query: {APPLY_FIX_QUERY!r})")
 
     data = _post_explain(gpt_host, token, sbom_id, APPLY_FIX_QUERY, metadata=metadata)
     _raise_on_explain_error(data, "Apply fix plan")
@@ -1565,9 +1744,12 @@ def print_fix_plan(data: dict):
 
 # ── veecli fix config ─────────────────────────────────────────────────────────
 
-VERIFY_SCRIPT_NAME   = "lineaje-verify.sh"
-VERIFY_NPMRC_NAME    = "lineaje-verify.npmrc"
-VERIFY_PIP_CONF_NAME = "lineaje-verify-pip.conf"
+VERIFY_SCRIPT_NAME      = "lineaje-verify.sh"
+VERIFY_NPMRC_NAME       = "lineaje-verify.npmrc"
+VERIFY_PIP_CONF_NAME    = "lineaje-verify-pip.conf"
+VERIFY_SETTINGS_XML_NAME = "lineaje-verify-settings.xml"
+VERIFY_NUGET_CONFIG_NAME = "lineaje-verify.nuget.config"
+VERIFY_INIT_GRADLE_NAME = "lineaje-verify-init.gradle"
 
 ACTION_DIR    = Path(__file__).resolve().parent
 TEMPLATES_DIR = ACTION_DIR / "templates"
@@ -1595,8 +1777,10 @@ def _render_template(name: str, **subs) -> str:
 # where it finds its npmrc, pip config and third_party tree relative to itself.
 VERIFY_SCRIPT_SRC = Path(__file__).resolve().parent / VERIFY_SCRIPT_NAME
 
-# Agent-level timeout written into fix.yaml.
-VERIFY_TIMEOUT_SECONDS = 1800
+# Agent-level timeout written into fix.yaml. Raised from 1800 for Java: a cold
+# Gradle verify downloads the distribution and the full dependency graph once per
+# patched component, and a multi-module build can take well past half an hour.
+VERIFY_TIMEOUT_SECONDS = 3600
 
 def _npmrc_content(token: str, gos_mode: str) -> str:
     """Use public npm by default and token auth for the GOS premium registry.
@@ -1609,6 +1793,50 @@ def _npmrc_content(token: str, gos_mode: str) -> str:
     return _render_template(
         "npmrc",
         SCOPED=registry.split("://", 1)[1],
+    )
+
+
+def _gradle_init_content(token: str, gos_mode: str) -> str:
+    """Gradle init script adding the GOS premium Maven registry to the verify build.
+
+    Like settings.xml, the password is read from ARTIFACTORY_MAVEN_TOKEN in the
+    hook's environment at build time rather than embedded here.
+    """
+    gos = _gos_premium_env(token, gos_mode)
+    return _render_template(
+        "init.gradle",
+        REGISTRY_URL=gos["GOS_PREMIUM_MAVEN_REGISTRY"],
+        USERNAME=gos["GOS_PREMIUM_REGISTRY_USERNAME"],
+    )
+
+
+def _maven_settings_content(token: str, gos_mode: str) -> str:
+    """Maven user settings.xml pointing at the GOS premium Maven registry.
+
+    The password is a Maven-interpolated ${env.*} reference, not the raw token —
+    resolved by Maven itself from the verification hook's environment, same
+    principle as npmrc's ${ARTIFACTORY_NPM_TOKEN} expansion.
+    """
+    gos = _gos_premium_env(token, gos_mode)
+    return _render_template(
+        "settings.xml",
+        REGISTRY_URL=gos["GOS_PREMIUM_MAVEN_REGISTRY"],
+        USERNAME=gos["GOS_PREMIUM_REGISTRY_USERNAME"],
+    )
+
+
+def _nuget_config_content(token: str, gos_mode: str) -> str:
+    """NuGet.Config with nuget.org plus the GOS premium NuGet feed.
+
+    The password is a NuGet %ENV_VAR% reference, not the raw token — resolved by
+    NuGet itself from the verification hook's environment, same principle as the
+    npmrc and settings.xml.
+    """
+    gos = _gos_premium_env(token, gos_mode)
+    return _render_template(
+        "nuget.config",
+        FEED_URL=gos["GOS_PREMIUM_NUGET_REGISTRY"],
+        USERNAME=gos["GOS_PREMIUM_REGISTRY_USERNAME"],
     )
 
 
@@ -1634,9 +1862,32 @@ def _node_bin_dir(version: str) -> str:
     return str(THIRD_PARTY / f"node-{matches[0]}" / "bin") if matches else ""
 
 
+def _maven_bin_dir() -> str:
+    """Maven is a single pinned version (MAVEN_VERSION), unlike per-version Node/Python —
+    no language_version lookup needed."""
+    return str(THIRD_PARTY / MAVEN_DIR / "bin")
+
+
+def _dotnet_bin_dir() -> str:
+    """The .NET SDK is installed by action.yml (not Python) into a single
+    third_party/linux/dotnet dir, with the channel resolved by dotnet-install."""
+    return str(THIRD_PARTY / "dotnet")
+def _gradle_install_dir() -> str:
+    """Directory holding every gradle-<version>/ install. Unlike Maven there is no
+    single pinned version, so the hook picks one itself (the project's wrapper
+    first, then by JDK) from the installs under this directory."""
+    return str(THIRD_PARTY)
+
+
+def _go_bin_dir(version: str) -> str:
+    """setup_go_runtime installs into third_party/linux/go-{minor} keyed by the
+    minor version string itself (e.g. "1.21"), not a resolved patch version."""
+    return str(THIRD_PARTY / f"go-{version}" / "bin") if version in GO_VERSIONS else ""
+
+
 def write_fix_config(veecli_path: str, token: str = "", gos_mode: str = "observe",
                      language: str = "", language_version: str = "",
-                     connect_to_fortknox: bool = True,
+                     connect_to_fortknox: bool = True, repo_root: str = "",
                      timeout_seconds: int = VERIFY_TIMEOUT_SECONDS) -> Path:
     """Write fix.yaml and the verify hook's script and credentials into the veecli dir.
 
@@ -1650,10 +1901,21 @@ def write_fix_config(veecli_path: str, token: str = "", gos_mode: str = "observe
     The hook is blocking: a patched manifest whose pins cannot be installed is
     rejected rather than copied, by exiting non-zero. connect_to_fortknox=False
     relies on that: the verify hook is told (via fix.yaml's --connect-to-fortknox
-    arg) to check Node.js manifests against the public npm registry instead of
-    Fortknox, so any patch that needed a Lineaje-rebuilt version fails to
-    install and is rejected rather than uploaded. No effect on Python, whose
-    verification never used Fortknox.
+    arg) to check Node.js manifests against the public npm registry and Java
+    manifests against Maven Central instead of Fortknox, so any patch that
+    needed a Lineaje-rebuilt version fails to resolve and is rejected rather
+    than uploaded. No effect on Python, whose verification never used Fortknox,
+    or on Go — there is no GOS/Fortknox Go module proxy yet, so the go case
+    always uses the public Go proxy regardless of this flag.
+
+    repo_root (java, golang and dotnet only): the original full checkout, passed
+    to the hook as --repo-root. veecli's --task-dir contains only the specific
+    file(s) a patch task touches (e.g. just core/pom.xml out of a core+app
+    reactor, just go.mod out of a module with a local `replace` directive, or
+    just one .csproj out of a solution with ProjectReferences and a shared
+    Directory.Packages.props), not the whole project, so the hook reconstructs
+    the full tree from repo_root and overlays the patched file(s) from
+    --task-dir on top of it.
     """
     veecli_dir = Path(veecli_path).parent
 
@@ -1679,6 +1941,41 @@ def write_fix_config(veecli_path: str, token: str = "", gos_mode: str = "observe
         pip_conf.chmod(0o600)
         log("info", f"Wrote {pip_conf} (extra-index-url from pip_extra_index_url)")
 
+    settings_xml = veecli_dir / VERIFY_SETTINGS_XML_NAME
+    if connect_to_fortknox and token:
+        settings_xml.write_text(_maven_settings_content(token, gos_mode))
+        settings_xml.chmod(0o600)
+        log("info", f"Wrote {settings_xml} (GOS premium maven registry, {gos_mode} mode)")
+    elif not connect_to_fortknox:
+        log("info", "connect_to_fortknox=false — skipping maven settings.xml; verify hook will "
+                    "resolve Java dependencies from Maven Central only")
+    else:
+        log("warn", "No CLI token available — skipping maven settings.xml; "
+                    "mvn in the verify hook will not resolve lineaje-rebuilt versions")
+
+    nuget_config = veecli_dir / VERIFY_NUGET_CONFIG_NAME
+    if connect_to_fortknox and token:
+        nuget_config.write_text(_nuget_config_content(token, gos_mode))
+        nuget_config.chmod(0o600)
+        log("info", f"Wrote {nuget_config} (GOS premium NuGet registry, {gos_mode} mode)")
+    elif not connect_to_fortknox:
+        log("info", "connect_to_fortknox=false — skipping nuget.config; verify hook will "
+                    "restore .NET dependencies from nuget.org only")
+    else:
+        log("warn", "No CLI token available — skipping nuget.config; "
+                    "dotnet restore in the verify hook will not resolve lineaje-rebuilt versions")
+    init_gradle = veecli_dir / VERIFY_INIT_GRADLE_NAME
+    if connect_to_fortknox and token:
+        init_gradle.write_text(_gradle_init_content(token, gos_mode))
+        init_gradle.chmod(0o600)
+        log("info", f"Wrote {init_gradle} (GOS premium maven registry for Gradle, {gos_mode} mode)")
+    elif not connect_to_fortknox:
+        log("info", "connect_to_fortknox=false — skipping Gradle init script; verify hook will "
+                    "resolve Gradle dependencies from the project's own repositories only")
+    else:
+        log("warn", "No CLI token available — skipping Gradle init script; "
+                    "gradle in the verify hook will not resolve lineaje-rebuilt versions")
+
     if not VERIFY_SCRIPT_SRC.exists():
         raise RuntimeError(f"verify script missing from the action: {VERIFY_SCRIPT_SRC}")
     verify_script = veecli_dir / VERIFY_SCRIPT_NAME
@@ -1690,6 +1987,11 @@ def write_fix_config(veecli_path: str, token: str = "", gos_mode: str = "observe
         VERIFY_SCRIPT=verify_script,
         LANGUAGE=language,
         NODE_BIN_DIR=_node_bin_dir(language_version) if language == "node" else "",
+        MVN_BIN_DIR=_maven_bin_dir() if language == "java" else "",
+        DOTNET_BIN_DIR=_dotnet_bin_dir() if language == "dotnet" else "",
+        GRADLE_INSTALL_DIR=_gradle_install_dir() if language == "java" else "",
+        GO_BIN_DIR=_go_bin_dir(language_version) if language == "golang" else "",
+        REPO_ROOT=str(Path(repo_root).resolve()) if (language in {"java", "golang", "dotnet"} and repo_root) else "",
         CONNECT_TO_FORTKNOX=str(connect_to_fortknox).lower(),
         TIMEOUT=timeout_seconds,
     )
@@ -1746,7 +2048,7 @@ def _run_fix_plan(gpt_host: str, token: str, sbom_id: str, output_dir: str,
                   output_fix_dir: str = "", cli_token: str = "", gos_mode: str = "observe",
                   language: str = "", language_version: str = "",
                   connect_to_fortknox: bool = True,
-                  apply_poll_interval: int = 20, apply_max_attempts: int = 60):
+                  apply_poll_interval: int = 20, apply_max_attempts: int = 60) -> dict | None:
     """Orchestrate gos plan → fix plan request → poll → print → download.
 
     With gos=False the plan's own pre-signed artifacts are downloaded (the
@@ -1755,6 +2057,10 @@ def _run_fix_plan(gpt_host: str, token: str, sbom_id: str, output_dir: str,
     each suggested_purl against the GOS artifactory and queues patch tasks,
     then `veecli fix --poll-tasks` waits on those tasks and writes the patched
     manifests into output_fix_dir.
+
+    Returns the fix plan response, or None when the fetch itself failed. This
+    function stays best-effort (fetching a fix plan decorates an already-successful
+    scan), so failures here warn rather than fail the scan.
     """
     try:
         request_gos_plan(gpt_host, token, sbom_id)
@@ -1775,23 +2081,35 @@ def _run_fix_plan(gpt_host: str, token: str, sbom_id: str, output_dir: str,
 
         write_raw_fix_plan(fix_data, output_dir=output_dir)
 
+        # Go is curated-only: it never connects to Fortknox, so a Lineaje-rebuilt
+        # candidate can never resolve there regardless of connect_to_fortknox.
+        go_curated_only = gos and language == "golang"
+        if gos and (not connect_to_fortknox or go_curated_only):
+            excluded = [p for p in plan_details if "-lineaje-" in p.get("suggested_purl", "")]
+            if excluded:
+                plan_details = [p for p in plan_details if "-lineaje-" not in p.get("suggested_purl", "")]
+                fix_data.setdefault("meta_data", {})["plan_details"] = plan_details
+                cves = sorted({c for p in excluded for c in p.get("vuln_fixed", [])})
+                log("warn", f"{'Go is curated-only' if go_curated_only else 'connect_to_fortknox=false'}: dropped {len(excluded)} Fortknox-only fix "
+                            f"candidate(s) before submitting — affected CVEs: {', '.join(cves)}")
+
         if overall_status == "available" and not plan_details:
             log("info", fix_data.get("answer") or "No fixes available.")
             log("info", "No patch artifacts to download")
-            return
+            return fix_data
 
         print_fix_plan(fix_data)
 
         if not gos:
             download_artifacts(fix_data, output_dir=output_dir)
-            return
+            return fix_data
 
         if not plan_details:
             log("warn", "Fix plan returned no components — nothing to apply, skipping veecli fix")
-            return
+            return fix_data
 
         write_fix_config(veecli, cli_token, gos_mode, language, language_version,
-                         connect_to_fortknox=connect_to_fortknox)
+                         connect_to_fortknox=connect_to_fortknox, repo_root=src_folder)
         applied = apply_fix_left_plan(
             gpt_host, token, sbom_id, plan_details,
             poll_interval=apply_poll_interval,
@@ -1800,11 +2118,13 @@ def _run_fix_plan(gpt_host: str, token: str, sbom_id: str, output_dir: str,
         if not (applied.get("task_ids") or []):
             log("info", "No patch tasks were queued — skipping veecli fix (it would have "
                         "nothing to poll). No patched manifests will be produced.")
-            return
+            return fix_data
         run_veecli_fix(veecli, sbom_id, src_folder, output_fix_dir, cli_token, gos_mode)
         _print_fix_dir(output_fix_dir)
+        return fix_data
     except Exception as e:
         log("warn", f"Failed to fetch fix plan: {e}")
+        return None
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────
@@ -1817,7 +2137,7 @@ def main():
     # scan identity (both modes)
     parser.add_argument("--name",     required=True, help="Lineaje project name")
     parser.add_argument("--version",  required=True, help="Lineaje project version")
-    parser.add_argument("--org-name", default="", help="Lineaje organization name (auto-derived from token if omitted)")
+    parser.add_argument("--org-name", required=True, help="Lineaje organization name (veecli switches to it; token tenant is validated against it)")
 
     # image scan args
     parser.add_argument("--image",             default="", help="Container image reference (activates image scan mode)")
@@ -1842,6 +2162,7 @@ def main():
     parser.add_argument("--src-url",      default="", help="GitHub repository URL (source scan)")
     parser.add_argument("--matching-ref", default="", help="Branch / tag / commit (source scan)")
     parser.add_argument("--fast-scan",    action="store_true", default=False, help="Pass --fast-scan to veecli")
+    parser.add_argument("--no-lookup",    action="store_true", default=False, help="Pass --no-lookup to veecli collect (always on for --language java)")
     parser.add_argument("--gos-mode", default="observe", choices=["observe", "enforce"],
                         help="GOS premium registry mode: observe | enforce (default: observe)")
     parser.add_argument("--exclude-test-dependency",     default="true", help="Exclude test deps (source scan, true/false)")
@@ -1852,6 +2173,8 @@ def main():
     parser.add_argument("--refresh-token", required=True, help="Lineaje refresh token")
     parser.add_argument("--config-orig",   required=True, help="Path to config-orig.json from veecli tarball")
     parser.add_argument("--config", default=str(DEFAULT_CONFIG), help="Destination for generated config.json")
+    parser.add_argument("--reuse-config", action="store_true", default=False,
+                        help="Reuse an existing config.json created by an earlier invocation in the same job")
     parser.add_argument("--auth-service", default="", help="Identity service base URL (default: LineajeAuthService from config-orig.json)")
     parser.add_argument("--scim-host", default="", help="SCIM service base URL override (default: SCIMHost from config-orig.json)")
     parser.add_argument("--scm-host", default="", help="SCM service base URL override (default: SCMHost from config-orig.json)")
@@ -1876,7 +2199,7 @@ def main():
     parser.add_argument("--skip-fix-plan", action="store_true", default=False, help="Skip fix plan after scan")
     parser.add_argument("--gos-fix-plan", action="store_true", default=False,
                         help="After the fix plan, apply it via the GPT service and run `veecli fix` to "
-                            "download patched manifests (Python and Node.js source scans only)")
+                            "download patched manifests (Python, Node.js, Java, Go and .NET source scans only)")
     parser.add_argument("--output-fix-dir", default="",
                         help="Where `veecli fix` writes patched manifests (default: <output-dir>/fix)")
     parser.add_argument("--no-connect-to-fortknox", action="store_true", default=False,
@@ -1910,8 +2233,8 @@ def main():
     # for it to act on in image mode.
     if args.gos_fix_plan and scan_mode != "source":
         sys.exit("[error] --gos-fix-plan is only supported for source scans")
-    if args.gos_fix_plan and args.language not in {"python", "node"}:
-        sys.exit("[error] --gos-fix-plan is only supported for Python and Node.js source scans")
+    if args.gos_fix_plan and args.language not in {"python", "node", "java", "golang", "dotnet"}:
+        sys.exit("[error] --gos-fix-plan is only supported for Python, Node.js, Java, Go and .NET source scans")
     if args.gos_fix_plan and args.skip_fix_plan:
         sys.exit("[error] --gos-fix-plan cannot be combined with --skip-fix-plan")
 
@@ -1948,6 +2271,7 @@ def main():
             setup_java_runtime(args.language_version)
             patch_runtimes_config(args.veecli, args.language_version)
             patch_tools_config_maven(args.veecli)
+            patch_tools_config_gradle(args.veecli, args.language_version)
         elif args.language == "python":
             setup_python_runtime(args.language_version)
             patch_runtimes_config_python(args.veecli, args.language_version)
@@ -1956,26 +2280,6 @@ def main():
         elif args.language == "golang":
             setup_go_runtime(args.language_version)
             patch_runtimes_config_go(args.veecli, args.language_version)
-            # cyclonedx-gomod v1.10+ calls `go list -mod readonly`, which
-            # requires go.sum to exist. Run `go mod tidy` to generate it when
-            # the project is NOT using vendor mode (vendor/ dir present means
-            # -mod=vendor is implied and tidy would fail or be unnecessary).
-            go_bin = THIRD_PARTY / f"go-{args.language_version}" / "bin" / "go"
-            if go_bin.exists() and args.src_folder:
-                vendor_dir = Path(args.src_folder) / "vendor"
-                if vendor_dir.is_dir():
-                    log("info", "vendor/ directory detected — skipping go mod tidy (vendor mode)")
-                else:
-                    log("info", f"Running go mod tidy in {args.src_folder}")
-                    tidy = subprocess.run(
-                        [str(go_bin), "mod", "tidy"],
-                        cwd=args.src_folder,
-                        capture_output=True, text=True,
-                    )
-                    if tidy.returncode == 0:
-                        log("info", "go mod tidy succeeded — go.sum generated")
-                    else:
-                        log("warn", f"go mod tidy failed (non-fatal): {tidy.stderr.strip()}")
         elif args.language == "dotnet":
             log("info", f".NET {args.language_version} — runtime installed by action setup step")
         elif args.language == "rust":
@@ -1983,7 +2287,7 @@ def main():
 
     # ── 1. Build config.json ───────────────────────────────────────────────────
     veecli_dir = Path(args.veecli).parent
-    if Path(args.config).exists():
+    if args.reuse_config and Path(args.config).exists():
         log("info", "Reusing existing config.json (token already exchanged this job)")
     else:
         host_overrides = {
@@ -1998,13 +2302,20 @@ def main():
         shutil.copy2(args.config, veecli_dir / "config.json")
         log("info", f"Copied config.json to {veecli_dir}/config.json")
 
+    if args.org_name:
+        _cfg = load_config(args.config)
+        validate_org_matches_token(
+            _cfg.get("LineajeAuthService", ""), get_auth_token(_cfg), args.org_name,
+        )
+
     # ── 2. Run veecli collect ──────────────────────────────────────────────────
     cli_token = args.refresh_token
+    no_lookup = args.no_lookup or args.language == "java"
     if scan_mode == "image":
         output = run_veecli_image(
             args.veecli, args.image, args.name, args.version,
             args.org_name, args.output_dir, args.metafiles, args.image_source_type,
-            cli_token, args.gos_mode,
+            cli_token, args.gos_mode, no_lookup,
         )
     else:
         exclude_test     = args.exclude_test_dependency.lower()     not in ("false", "0", "no")
@@ -2021,15 +2332,27 @@ def main():
         )
         output = run_veecli_source(
             args.veecli, args.input_json, args.org_name, args.output_dir, args.fast_scan,
-            cli_token, args.gos_mode,
+            cli_token, args.gos_mode, no_lookup,
         )
 
     job_id = parse_job_id(output)
     log("info", f"Job ID: {job_id}")
 
-    # ── 3. Reload config (veecli may have refreshed the token) ─────────────────
-    cfg = load_config(args.config)
+    # ── 3. Reload config (veecli switch-org / refresh rewrites AccessToken) ────
+    # With --org-name, veecli runs switch-org during collect and writes the
+    # org-scoped access token into config.json. Everything downstream (SCIM
+    # polling, vuln summary, fix plan) must use that token, not the
+    # exchanged token seeded into config.json before collect.
+    # veecli runs from (and writes to) its own directory's config.json, not
+    # necessarily the copy at args.config. Read whichever copy was modified most
+    # recently (the chosen path is logged below).
+    candidates = [p for p in (veecli_dir / "config.json", Path(args.config)) if p.exists()]
+    config_path = max(candidates, key=lambda c: c.stat().st_mtime)
+    log("info", f"Reading post-collect config from {config_path}")
+    cfg = load_config(str(config_path))
     token = get_auth_token(cfg)
+    validate_org_matches_token(cfg.get("LineajeAuthService", ""), token, args.org_name)
+    log("info", "Using org-scoped access token from veecli's config.json")
     scim_host = get_scim_host(cfg)
     data_host = get_data_host(cfg, args.data_host)
 
