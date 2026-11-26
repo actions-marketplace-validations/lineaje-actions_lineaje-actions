@@ -2318,7 +2318,7 @@ def main():
 
     # polling (both modes)
     parser.add_argument("--poll-interval", type=int, default=30, help="Seconds between status polls")
-    parser.add_argument("--max-attempts",  type=int, default=30, help="Max polling attempts")
+    parser.add_argument("--max-attempts",  type=int, default=60, help="Max polling attempts")
 
     # optional overrides (both modes)
     parser.add_argument("--data-host",  default="", help="Data/GraphQL service base URL override (default: GraphQLServiceHost from config-orig.json)")
