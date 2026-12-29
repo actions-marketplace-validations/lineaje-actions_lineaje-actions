@@ -45,6 +45,10 @@ inputs:
     description: "Output directory for veecli; cleared before each scan invocation"
     required: false
     default: "/tmp/lineaje-scan-output"
+  enable_debug:
+    description: "Use the debug veecli build instead of the standard build (true | false)"
+    required: false
+    default: "false"
 
   # ── Image scan ──────────────────────────────────────────────────────────────
   image:
@@ -70,7 +74,7 @@ inputs:
     required: false
     default: ''
   language_version:
-    description: "[source] Version to install (required if language set). java: '17', python: '3.10', node: '18' | '20' | '22' | '24' | '26', dotnet: '8.0', golang: '1.18' | '1.19' | '1.20' | '1.21' | '1.22' | '1.23' | '1.24' | '1.25' | '1.26', rust: e.g. '1.75.0' (a real rustup toolchain version)"
+    description: "[source] Version to install (required if language set). java: '17', python: '3.10', node: '18' | '20' | '22' | '24' | '26', dotnet: '8.0', golang: '1.18' | '1.19' | '1.20' | '1.21' | '1.22' | '1.23' | '1.24' | '1.25' | '1.26' | '1.27', rust: e.g. '1.75.0' (a real rustup toolchain version)"
     required: false
     default: ''
   matching_ref:
@@ -84,13 +88,13 @@ inputs:
 
   # ── Post-scan ────────────────────────────────────────────────────────────────
   post_scan:
-    description: "scan_only | fix_plan | fix_plan_gos_compat (Python, Node.js, Java, .NET and Go source scans only; checks Fortknox package availability and installation compatibility, then retrieves verified candidate manifests)"
+    description: "scan_only | fix_plan | fix_plan_gos_compat (Python, Node.js, Java, .NET and Go source scans only; verifies candidate manifests, with optional Fortknox support)"
     required: false
     default: "scan_only"
   connect_to_fortknox:
-    description: "[fix_plan_gos_compat only] When false, the compat check only ever suggests publicly available package versions — Lineaje-rebuilt (premium) packages are excluded. Default true."
+    description: "[fix_plan_gos_compat only] Set true to include Lineaje-rebuilt premium candidates and use Fortknox for verification where supported. Default false."
     required: false
-    default: "true"
+    default: "false"
 
   # ── Service endpoint overrides ──────────────────────────────────────────────-
   identity_url:
@@ -134,8 +138,14 @@ inputs:
 
 outputs:
   fix_artifact_uploaded:
-    description: "Whether a fix plan artifact was produced and uploaded (true/false). Image: patched Dockerfile. Source: pom.xml / requirements.txt / package.json / build.gradle / go.mod / Cargo.toml etc."
+    description: "Whether patched files were detected for upload (true/false). Use fix_artifact_name to confirm an artifact was uploaded."
     value: ${{ steps.lineaje_scan.outputs.fix_artifact_uploaded }}
+  fix_artifact_name:
+    description: "Name of the uploaded patched-files artifact, or empty when no artifact was uploaded."
+    value: ${{ steps.artifact_outputs.outputs.fix_artifact_name }}
+  raw_fix_plan_artifact_name:
+    description: "Name of the uploaded raw fix-plan artifact, or empty when no artifact was uploaded."
+    value: ${{ steps.artifact_outputs.outputs.raw_fix_plan_artifact_name }}
   patched_dockerfile:
     description: "Absolute path to the patched Dockerfile on the runner (image scan + fix_plan only). Empty string otherwise."
     value: ${{ steps.lineaje_scan.outputs.patched_dockerfile }}
@@ -143,7 +153,7 @@ outputs:
     description: "Full Lineaje SBOM identifier produced by the scan. Empty if the scan did not produce one."
     value: ${{ steps.lineaje_scan.outputs.sbom_id }}
   ech_count:
-    description: "Combined count of Exploited + Critical + High vulnerabilities (ECH). Zero means the image meets the gold criteria."
+    description: "Combined count of Exploited + Critical + High vulnerabilities (ECH). Check scan warnings before treating zero as a clean result."
     value: ${{ steps.lineaje_scan.outputs.ech_count }}
   premium_only:
     description: "True when a fix plan was produced and every available fix is premium type (no curated fixes). False otherwise."
@@ -203,6 +213,7 @@ runs:
       if: inputs.scan_type == 'source'
       shell: bash
       env:
+        CONNECT_TO_FORTKNOX: ${{ inputs.connect_to_fortknox }}
         LANGUAGE: ${{ inputs.language }}
         LANGUAGE_VERSION: ${{ inputs.language_version }}
         POST_SCAN: ${{ inputs.post_scan }}
@@ -213,6 +224,12 @@ runs:
         fi
         if [ -z "$LANGUAGE_VERSION" ]; then
           echo "[error] 'language_version' input is required for source scan"
+          exit 1
+        fi
+        if [ "$POST_SCAN" = "fix_plan_gos_compat" ] \
+          && [ "$CONNECT_TO_FORTKNOX" != "true" ] \
+          && [ "$CONNECT_TO_FORTKNOX" != "false" ]; then
+          echo "[error] 'connect_to_fortknox' must be 'true' or 'false'"
           exit 1
         fi
         if [ "$POST_SCAN" = "fix_plan_gos_compat" ] \
@@ -230,19 +247,56 @@ runs:
     # ── 2. Download and extract veecli ────────────────────────────────────────
     - name: Download and extract veecli
       shell: bash
+      env:
+        ENABLE_DEBUG: ${{ inputs.enable_debug }}
       run: |
+        case "$ENABLE_DEBUG" in
+          true)
+            VEECLI_VARIANT="debug"
+            VEECLI_URL="https://downloads.prod.veedna.com/veecli_debug.tar.gz"
+            VEECLI_ARCHIVE="veecli.tar"
+            TAR_FLAGS="-xf"
+            ;;
+          false)
+            VEECLI_VARIANT="standard"
+            VEECLI_URL="https://downloads.prod.veedna.com/veecli_latest.tar.gz"
+            VEECLI_ARCHIVE="veecli.tar.gz"
+            TAR_FLAGS="-xzf"
+            ;;
+          *)
+            echo "[error] 'enable_debug' must be 'true' or 'false'"
+            exit 1
+            ;;
+        esac
+
         # Reuse veecli only after this action completed setup earlier in the same
         # job. Self-hosted runners may retain /opt/veecli across jobs, while the
         # action checkout, virtualenv, and $GITHUB_ENV values do not persist.
-        if [ "${LINEAJE_ACTION_SETUP_COMPLETE:-}" = "true" ] && [ -x /opt/veecli/veecli ]; then
-          echo "VEECLI_ALREADY_SETUP=true" >> "$GITHUB_ENV"
-          echo "VEECLI_PATH=$(realpath /opt/veecli/veecli)" >> "$GITHUB_ENV"
-          exit 0
+        if [ "${LINEAJE_ACTION_SETUP_COMPLETE:-}" = "true" ] \
+          || [ "${VEECLI_PREVIOUSLY_SETUP:-}" = "true" ]; then
+          echo "VEECLI_PREVIOUSLY_SETUP=true" >> "$GITHUB_ENV"
+        else
+          echo "VEECLI_PREVIOUSLY_SETUP=false" >> "$GITHUB_ENV"
         fi
 
+        if [ "${LINEAJE_ACTION_SETUP_COMPLETE:-}" = "true" ] && [ -x /opt/veecli/veecli ]; then
+          if [ "${LINEAJE_VEECLI_VARIANT:-}" = "$VEECLI_VARIANT" ]; then
+            echo "[info] Reusing $VEECLI_VARIANT veecli"
+            echo "VEECLI_ALREADY_SETUP=true" >> "$GITHUB_ENV"
+            echo "VEECLI_PATH=$(realpath /opt/veecli/veecli)" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "[info] Switching to $VEECLI_VARIANT veecli"
+        fi
+
+        echo "VEECLI_ALREADY_SETUP=false" >> "$GITHUB_ENV"
+        echo "LINEAJE_ACTION_SETUP_COMPLETE=false" >> "$GITHUB_ENV"
+        echo "[info] Downloading $VEECLI_VARIANT veecli"
         EXTRACT_DIR=$(mktemp -d /tmp/veecli-extract-XXXXXX)
-        curl -fL https://downloads.prod.veedna.com/veecli_latest.tar.gz -o "$EXTRACT_DIR/veecli.tar.gz"
-        tar -xzf "$EXTRACT_DIR/veecli.tar.gz" -C "$EXTRACT_DIR"
+        curl -fL "$VEECLI_URL" -o "$EXTRACT_DIR/$VEECLI_ARCHIVE"
+        # The debug download is a plain tar despite its .tar.gz URL.
+        tar "$TAR_FLAGS" "$EXTRACT_DIR/$VEECLI_ARCHIVE" -C "$EXTRACT_DIR"
+        rm -f -- "$EXTRACT_DIR/$VEECLI_ARCHIVE"
 
         VEECLI_BIN=$(find "$EXTRACT_DIR" -name 'veecli' -not -name '*.tar.gz' -type f | head -1)
         if [ -z "$VEECLI_BIN" ]; then
@@ -258,6 +312,7 @@ runs:
           exit 1
         fi
         echo "CONFIG_ORIG_PATH=$(realpath "$CONFIG_ORIG")" >> "$GITHUB_ENV"
+        echo "LINEAJE_VEECLI_VARIANT=$VEECLI_VARIANT" >> "$GITHUB_ENV"
 
     # ── 3. Symlink veecli to /opt/veecli ──────────────────────────────────────
     - name: Symlink veecli to /opt/veecli
@@ -494,6 +549,7 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
+        PIP_EXTRA_INDEX_URL: ""
       run: |
         python3 -m venv "$ACTION_PATH/.venv"
         source "$ACTION_PATH/.venv/bin/activate"
@@ -513,6 +569,7 @@ runs:
         RUN_NUMBER: ${{ github.run_number }}
         SCAN_TYPE: ${{ inputs.scan_type }}
         SERVER_URL: ${{ github.server_url }}
+        SOURCE_DIR_INPUT: ${{ inputs.source_dir || '.' }}
         VERSION_PREFIX: ${{ inputs.version_prefix }}
       run: |
         write_env() {
@@ -534,11 +591,32 @@ runs:
         else
           BASE="$SCAN_TYPE-$RUN_NUMBER-$RUN_ATTEMPT"
           SUFFIX=""
-          [ "$VEECLI_ALREADY_SETUP" = "true" ] && SUFFIX="-patched"
+          # For source scans with non-default source_dir, include sanitized path to prevent monorepo collisions
+          SOURCE_DIR_PART=""
+          if [ "$SCAN_TYPE" = "source" ] && [ "$SOURCE_DIR_INPUT" != "." ]; then
+            # Sanitize path: remove leading ./ and replace / with - for artifact names
+            SANITIZED_DIR=$(echo "$SOURCE_DIR_INPUT" | sed 's|^\./||' | tr '/' '-')
+            SOURCE_DIR_PART="-$SANITIZED_DIR"
+          fi
+          
+          # For image scans with metafiles, include sanitized path for uniqueness
+          METAFILES_PART=""
+          if [ "$SCAN_TYPE" = "image" ] && [ -n "$METAFILES_INPUT" ] && [ "$METAFILES_INPUT" != "." ]; then
+            # Sanitize path: remove leading ./ and replace / with - for artifact names
+            SANITIZED_META=$(echo "$METAFILES_INPUT" | sed 's|^\./||' | tr '/' '-')
+            METAFILES_PART="-$SANITIZED_META"
+          fi
+          
+          # A variant switch reinstalls veecli but is still a subsequent scan in this job.
+          if [ "$VEECLI_PREVIOUSLY_SETUP" = "true" ] && [ -f "$GITHUB_WORKSPACE/.lineaje_previous_scan_types" ]; then
+            PREV_TYPES=$(cat "$GITHUB_WORKSPACE/.lineaje_previous_scan_types")
+            # Check if this scan type appeared in the history (comma-separated list)
+            echo "$PREV_TYPES" | tr ',' '\n' | grep -q "^${SCAN_TYPE}$" && SUFFIX="-patched"
+          fi
           if [ -n "$VERSION_PREFIX" ]; then
-            write_env PROJECT_VERSION "$VERSION_PREFIX-$BASE$SUFFIX"
+            write_env PROJECT_VERSION "$VERSION_PREFIX-$BASE$SOURCE_DIR_PART$METAFILES_PART$SUFFIX"
           else
-            write_env PROJECT_VERSION "$BASE$SUFFIX"
+            write_env PROJECT_VERSION "$BASE$SOURCE_DIR_PART$METAFILES_PART$SUFFIX"
           fi
         fi
         write_env SRC_URL "$SERVER_URL/$REPOSITORY"
@@ -605,7 +683,6 @@ runs:
         [ -n "$NOTIFICATION_URL" ] && SCAN_ARGS+=(--notification-host "$NOTIFICATION_URL")
         [ -n "$DATA_SERVICE_URL" ] && SCAN_ARGS+=(--data-host         "$DATA_SERVICE_URL")
         [ -n "$GPT_SERVICE_URL" ]  && SCAN_ARGS+=(--gpt-host          "$GPT_SERVICE_URL")
-        [ "$VEECLI_ALREADY_SETUP" = "true" ] && SCAN_ARGS+=(--reuse-config)
 
         if [ "$SCAN_TYPE" = "image" ]; then
           SCAN_ARGS+=(
@@ -682,10 +759,24 @@ runs:
           fi
         fi
 
-        # Parse E+C+H counts and sum them — gold criteria is ECH = 0
-        _E=$(awk '/[[:space:]]Exploited:/{print $NF; exit}' "$SCAN_LOG" 2>/dev/null); _E=${_E:-0}
-        _C=$(awk '/[[:space:]]Critical:/{print $NF; exit}'  "$SCAN_LOG" 2>/dev/null); _C=${_C:-0}
-        _H=$(awk '/[[:space:]]High:/{print $NF; exit}'      "$SCAN_LOG" 2>/dev/null); _H=${_H:-0}
+        # Parse only the dedicated vulnerability summary; fix-plan aggregates
+        # also contain Critical/High labels and are not scan totals.
+        read -r _E _C _H <<< "$(python3 - "$ACTION_PATH" "$SCAN_LOG" <<'PY'
+        import importlib
+        import sys
+        from pathlib import Path
+
+        sys.path.insert(0, sys.argv[1])
+        parse_summary = importlib.import_module("lineaje_scan_gh").parse_vulnerability_summary
+
+        counts = parse_summary(Path(sys.argv[2]).read_text())
+        if counts is None:
+            print("[warning] Could not parse ECH counts from the vulnerability summary; defaulting to zero", file=sys.stderr)
+            print("0 0 0")
+        else:
+            print(counts["Exploited"], counts["Critical"], counts["High"])
+        PY
+        )"
         ECH_COUNT=$(( _E + _C + _H ))
         echo "ech_count: ${ECH_COUNT}  (Exploited=${_E} Critical=${_C} High=${_H})"
         PREMIUM_ONLY=$(awk '/[[:space:]]Premium only:/{print $NF; exit}' "$SCAN_LOG" 2>/dev/null); PREMIUM_ONLY=${PREMIUM_ONLY:-false}
@@ -700,6 +791,19 @@ runs:
         echo "premium_only=${PREMIUM_ONLY}" >> "$GITHUB_OUTPUT"
 
         [ "$SCAN_EXIT" -eq 0 ] || exit "$SCAN_EXIT"
+
+    # ── 11b. Save scan type for next invocation (multi-scan detection) ────────
+    - name: Record scan type for next invocation
+      shell: bash
+      env:
+        SCAN_TYPE: ${{ inputs.scan_type }}
+      run: |
+        HISTORY_FILE="$GITHUB_WORKSPACE/.lineaje_previous_scan_types"
+        if [ -f "$HISTORY_FILE" ]; then
+          echo "$(cat "$HISTORY_FILE"),$SCAN_TYPE" > "$HISTORY_FILE"
+        else
+          echo "$SCAN_TYPE" > "$HISTORY_FILE"
+        fi
 
     # ── 12. Print package status from the fix plan ────────────────────────────
     - name: Print fix plan package status
@@ -776,21 +880,57 @@ runs:
                     summary.write("| " + " | ".join(markdown(value) for value in row) + " |\n")
         PY
 
+    - name: Prepare artifact names
+      id: artifact_names
+      shell: bash
+      env:
+        SCAN_TYPE: ${{ inputs.scan_type }}
+        PROJECT_VERSION: ${{ env.PROJECT_VERSION }}
+      run: |
+        python3 - <<'PY'
+        import os
+        import uuid
+
+        version = os.environ["PROJECT_VERSION"]
+        scan_type = os.environ["SCAN_TYPE"]
+        names = {
+            "image_fix": f"image-patched-dockerfile-{version}",
+            "source_fix": f"source-lineaje-fix-plan-{version}",
+            "source_gos_fix": f"source-lineaje-fix-plan-gos-{version}",
+            "raw_fix_plan": f"{scan_type}-lineaje-raw-fix-plan-{version}",
+        }
+        # Match the JavaScript trim used by actions/upload-artifact's input reader.
+        trim_chars = (
+            "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+            + "".join(chr(code) for code in range(0x2000, 0x200b))
+            + "\u2028\u2029\u202f\u205f\u3000\ufeff"
+        )
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            for key, name in names.items():
+                name = name.strip(trim_chars)
+                delimiter = f"LINEAJE_{uuid.uuid4().hex}"
+                while delimiter in name.splitlines():
+                    delimiter = f"LINEAJE_{uuid.uuid4().hex}"
+                output.write(f"{key}<<{delimiter}\n{name}\n{delimiter}\n")
+        PY
+
     # ── 13. Upload fix plan artifact (image scan: patched Dockerfile) ─────────
     - name: Upload patched Dockerfile
+      id: upload_image_fix
       if: inputs.scan_type == 'image' && steps.lineaje_scan.outputs.fix_artifact_uploaded == 'true'
       uses: actions/upload-artifact@v4
       with:
-        name: patched-dockerfile
+        name: ${{ steps.artifact_names.outputs.image_fix }}
         path: ${{ inputs.output_dir }}/Dockerfile*
         if-no-files-found: ignore
 
     # ── 14. Upload fix plan artifact (source scan: pom.xml, requirements.txt, etc.)
     - name: Upload fix plan artifacts
+      id: upload_source_fix
       if: inputs.scan_type == 'source' && steps.lineaje_scan.outputs.post_scan_effective == 'fix_plan' && steps.lineaje_scan.outputs.fix_artifact_uploaded == 'true'
       uses: actions/upload-artifact@v4
       with:
-        name: lineaje-fix-plan
+        name: ${{ steps.artifact_names.outputs.source_fix }}
         path: |
           ${{ inputs.output_dir }}/pom.xml
           ${{ inputs.output_dir }}/build.gradle
@@ -808,10 +948,11 @@ runs:
 
     # ── 15. Upload raw fix plan response (fix_plan, fix_plan_gos_compat)
     - name: Upload raw fix plan
+      id: upload_raw_fix_plan
       if: steps.lineaje_scan.outputs.post_scan_effective == 'fix_plan' || steps.lineaje_scan.outputs.post_scan_effective == 'fix_plan_gos_compat'
       uses: actions/upload-artifact@v4
       with:
-        name: lineaje-raw-fix-plan
+        name: ${{ steps.artifact_names.outputs.raw_fix_plan }}
         path: ${{ inputs.output_dir }}/raw-fix-plan.json
         if-no-files-found: ignore
 
@@ -819,13 +960,62 @@ runs:
     # Unlike step 13's fixed filename list, veecli fix mirrors the repo layout into
     # the fix dir, so the whole directory is uploaded.
     - name: Upload GOS fix artifacts
+      id: upload_source_gos_fix
       if: steps.lineaje_scan.outputs.post_scan_effective == 'fix_plan_gos_compat' && steps.lineaje_scan.outputs.fix_artifact_uploaded == 'true'
       uses: actions/upload-artifact@v4
       with:
-        name: lineaje-fix-plan
+        name: ${{ steps.artifact_names.outputs.source_gos_fix }}
         path: |
           ${{ inputs.output_dir }}/fix
           !${{ inputs.output_dir }}/fix/**/node_modules/**
           !${{ inputs.output_dir }}/fix/**/target/**
           !${{ inputs.output_dir }}/fix/**/obj/**
         if-no-files-found: ignore
+
+    - name: Set artifact outputs
+      id: artifact_outputs
+      shell: bash
+      env:
+        IMAGE_FIX_ID: ${{ steps.upload_image_fix.outputs.artifact-id }}
+        IMAGE_FIX_NAME: ${{ steps.artifact_names.outputs.image_fix }}
+        SOURCE_FIX_ID: ${{ steps.upload_source_fix.outputs.artifact-id }}
+        SOURCE_FIX_NAME: ${{ steps.artifact_names.outputs.source_fix }}
+        SOURCE_GOS_FIX_ID: ${{ steps.upload_source_gos_fix.outputs.artifact-id }}
+        SOURCE_GOS_FIX_NAME: ${{ steps.artifact_names.outputs.source_gos_fix }}
+        RAW_FIX_PLAN_ID: ${{ steps.upload_raw_fix_plan.outputs.artifact-id }}
+        RAW_FIX_PLAN_NAME: ${{ steps.artifact_names.outputs.raw_fix_plan }}
+      run: |
+        write_uploaded_name() {
+          local output_name="$1" artifact_name="$2"
+          if [ -z "$artifact_name" ]; then
+            echo "[error] uploaded artifact name is missing for $output_name" >&2
+            exit 1
+          fi
+          if [[ "$artifact_name" == *$'\n'* || "$artifact_name" == *$'\r'* ]]; then
+            echo "[error] uploaded artifact name contains a line break for $output_name" >&2
+            exit 1
+          fi
+          printf '%s=%s\n' "$output_name" "$artifact_name" >> "$GITHUB_OUTPUT"
+        }
+
+        fix_uploads=0
+        for artifact_id in "$IMAGE_FIX_ID" "$SOURCE_FIX_ID" "$SOURCE_GOS_FIX_ID"; do
+          if [ -n "$artifact_id" ]; then
+            fix_uploads=$((fix_uploads + 1))
+          fi
+        done
+        if [ "$fix_uploads" -gt 1 ]; then
+          echo "[error] multiple patched artifacts were uploaded by one scan" >&2
+          exit 1
+        fi
+
+        if [ -n "$IMAGE_FIX_ID" ]; then
+          write_uploaded_name fix_artifact_name "$IMAGE_FIX_NAME"
+        elif [ -n "$SOURCE_FIX_ID" ]; then
+          write_uploaded_name fix_artifact_name "$SOURCE_FIX_NAME"
+        elif [ -n "$SOURCE_GOS_FIX_ID" ]; then
+          write_uploaded_name fix_artifact_name "$SOURCE_GOS_FIX_NAME"
+        fi
+        if [ -n "$RAW_FIX_PLAN_ID" ]; then
+          write_uploaded_name raw_fix_plan_artifact_name "$RAW_FIX_PLAN_NAME"
+        fi
